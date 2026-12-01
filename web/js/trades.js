@@ -65,7 +65,7 @@ function alertLevelOptionsHtml(selected) {
 // 固定の-10〜-20%損切りより平均を下げずに大負けを減らせる。追証で先に強制決済されないよう、
 // 保証金は1倍で建玉の50%以上、2倍で60%以上が前提。
 const EXIT_RULE_HTML = `
-  <div class="card" style="font-size:12px;line-height:1.7;">
+  <div class="card" style="font-size:12px;line-height:1.7;text-align:left;">
     <div style="font-weight:bold;font-size:13px;margin-bottom:4px;">撤退ルール</div>
     <div>① 連動先の指数が200日線を下回り、かつ200日線が下向き（20営業日前より低い）になったら撤退</div>
     <div>② 安全弁：1倍型は−30%、2倍型は−40%で撤退</div>
@@ -135,7 +135,7 @@ function exitStatusHtml(code, upPct, firstDate, trend) {
   hit = hit || on3;
   lines.push(`③ 63営業日の期限：${due}（${passed}営業日経過）` + (on3 ? ' → <b style="color:#c0392b">期限到来</b>' : ""));
 
-  return `<div style="margin-top:6px;padding:6px 8px;border-left:3px solid ${hit ? "#c0392b" : "#888"};background:#8881;font-size:12px;line-height:1.7;">
+  return `<div style="text-align:left;margin-top:6px;padding:6px 8px;border-left:3px solid ${hit ? "#c0392b" : "#888"};background:#8881;font-size:12px;line-height:1.7;">
     ${lines.map((l) => `<div>${l}</div>`).join("")}
     <div class="meta">${sym && trend?.generated ? `判定は${new Date(trend.generated).toLocaleDateString("ja-JP")}の終値。祝日は数えていません` : ""}</div>
   </div>`;
