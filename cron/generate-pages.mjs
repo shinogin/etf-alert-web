@@ -404,6 +404,65 @@ ${rows}
 <p style="font-size:12px;opacity:0.6;">このページの下落統計は、分割の影響を除いた調整後の価格で計算しています。最新の情報は運用会社の発表をご確認ください。</p>`;
 }
 
+
+// ---------- 保有中の撤退判定用データ（web/trend.json） ----------
+// 撤退ルール（2026-11-30決定、1986〜2026年の指数データで検証）:
+//  ① 連動先の指数が200日線を下回り、かつ200日線が20営業日前より下がったら撤退
+//  ② 安全弁: 1倍は-30%、2倍は-40%で撤退  ③ 63営業日で決済
+// ①の判定には200日分の価格が要るため、ここで毎日計算して売買記録タブに渡す。
+const TREND_REFS = [
+  [/日経平均|日経225|日経レバ|日経ダブル/, "^N225", "日経平均"],
+  [/NASDAQ|ナスダック/i, "^NDX", "NASDAQ100"],
+  [/S&P\s?500/i, "^GSPC", "S&P500"],
+  [/ダウ|NYダウ|DJIA/, "^DJI", "NYダウ"],
+  [/TOPIX/i, "1306.T", "TOPIX(1306)"],
+];
+function trendRefFor(entry, code) {
+  const text = `${entry?.name || ""} ${entry?.index_name || ""}`.normalize("NFKC");
+  for (const [re, sym, label] of TREND_REFS) if (re.test(text)) return { sym, label };
+  // 対応表にない銘柄は、1倍型なら自分自身の価格で判定する（2倍型は連動先が分からないので判定しない）
+  if (entry?.is_leveraged) return null;
+  return { sym: `${code}.T`, label: `${code}自身` };
+}
+async function fetchTrend(sym) {
+  try {
+    const res = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?range=2y&interval=1d`, {
+      headers: { "User-Agent": YF_UA },
+    });
+    if (!res.ok) return null;
+    const r = (await res.json()).chart?.result?.[0];
+    const px = (r?.indicators?.adjclose?.[0]?.adjclose || r?.indicators?.quote?.[0]?.close || []).filter((x) => x != null && x > 0);
+    if (px.length < 221) return null;
+    const ma = (end) => px.slice(end - 200, end).reduce((a, b) => a + b, 0) / 200;
+    const n = px.length, close = px[n - 1], ma200 = ma(n), ma200prev = ma(n - 20);
+    // 今の価格のまま横ばいだった場合に、200日線が下向き（20営業日前より低い）に変わるまでの営業日数
+    let flatDays = null;
+    const sim = px.slice();
+    for (let k = 1; k <= 250; k++) {
+      sim.push(close);
+      const m = sim.length;
+      const a = sim.slice(m - 200).reduce((x, y) => x + y, 0) / 200;
+      const b = sim.slice(m - 220, m - 20).reduce((x, y) => x + y, 0) / 200;
+      if (a < b) { flatDays = k; break; }
+    }
+    return { close, ma200, ma200prev, below: close < ma200, falling: ma200 < ma200prev, flatDays };
+  } catch (e) {
+    return null;
+  }
+}
+async function writeTrendJson(trades, catalog) {
+  const catByCode = Object.fromEntries(catalog.map((c) => [c.code, c]));
+  const openCodes = [...new Set(trades.filter((t) => !t.is_closed).map((t) => t.code))];
+  const byCode = {}, refs = {};
+  for (const code of openCodes) {
+    const ref = trendRefFor(catByCode[code], code);
+    byCode[code] = ref ? ref.sym : null;
+    if (ref && !refs[ref.sym]) refs[ref.sym] = { label: ref.label, ...(await fetchTrend(ref.sym)) };
+  }
+  writeFileSync(`${OUT_ROOT}/trend.json`, JSON.stringify({ generated: new Date().toISOString(), byCode, refs }));
+  console.log("trend.json:", JSON.stringify(byCode));
+}
+
 async function fetchAllOwnStats(catalog) {
   const results = {};
   let idx = 0, ok = 0, fail = 0;
@@ -491,6 +550,8 @@ async function main() {
     "code,name,position_type,alert_level,entry_date,entry_price,quantity,exit_date,exit_price,pnl,return_pct,holding_days,is_closed,memo"
   );
   const stats = (statsRows && statsRows[0]) || {};
+
+  await writeTrendJson(trades, catalog);
 
   console.log("銘柄固有の下落ヒストリを取得中...");
   const ownStats = await fetchAllOwnStats(catalog);

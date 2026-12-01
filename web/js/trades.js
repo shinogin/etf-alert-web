@@ -57,6 +57,90 @@ function alertLevelOptionsHtml(selected) {
   return html;
 }
 
+// ---------- 撤退ルール ----------
+// 2026-11-30決定。1986〜2026年の日経平均・S&P500・NASDAQ100・SOX（2倍型は日次×2で合成）で、
+// 当日-3%かつ20日高値比-7%以上で買った480件を検証した結果:
+//  損切りなし63日保有 → 平均 1倍+3.5% / 2倍+6.6%、悪いほうから5% 1倍-28% / 2倍-53%
+//  このルール       → 平均 1倍+2.6% / 2倍+5.3%、悪いほうから5% 1倍-12% / 2倍-31%
+// 固定の-10〜-20%損切りより平均を下げずに大負けを減らせる。追証で先に強制決済されないよう、
+// 保証金は1倍で建玉の50%以上、2倍で60%以上が前提。
+const EXIT_RULE_HTML = `
+  <div class="card" style="font-size:12px;line-height:1.7;">
+    <div style="font-weight:bold;font-size:13px;margin-bottom:4px;">撤退ルール</div>
+    <div>① 連動先の指数が200日線を下回り、かつ200日線が下向き（20営業日前より低い）になったら撤退</div>
+    <div>② 安全弁：1倍型は−30%、2倍型は−40%で撤退</div>
+    <div>③ ①②に当たらなければ63営業日で決済</div>
+    <div class="meta" style="margin-top:4px;">追証で先に強制決済されないよう、保証金は1倍型で建玉の50%以上、2倍型で60%以上</div>
+  </div>`;
+
+function addBusinessDays(dateStr, n) {
+  const d = new Date(dateStr + "T00:00:00");
+  let k = 0;
+  while (k < n) {
+    d.setDate(d.getDate() + 1);
+    const w = d.getDay();
+    if (w !== 0 && w !== 6) k++;
+  }
+  return d.toISOString().slice(0, 10);
+}
+function businessDaysSince(dateStr) {
+  const d = new Date(dateStr + "T00:00:00"), today = new Date();
+  let k = 0;
+  while (d < today) {
+    d.setDate(d.getDate() + 1);
+    const w = d.getDay();
+    if (w !== 0 && w !== 6 && d <= today) k++;
+  }
+  return k;
+}
+
+function exitStatusHtml(code, upPct, firstDate, trend) {
+  const cat = typeof catalogCache !== "undefined" ? catalogCache : [];
+  const lev = !!cat.find((c) => c.code === code)?.is_leveraged;
+  const lines = [];
+  let hit = false;
+
+  // ① トレンド
+  const sym = trend?.byCode?.[code];
+  const r = sym ? trend.refs?.[sym] : null;
+  if (r && r.ma200) {
+    const gap = (r.close / r.ma200 - 1) * 100;
+    const slope = (r.ma200 / r.ma200prev - 1) * 100;
+    const on = r.below && r.falling;
+    hit = hit || on;
+    lines.push(
+      `① ${r.label}：200日線より${gap >= 0 ? "上" : "下"}（${signPct(gap)}）、線は${slope >= 0 ? "上向き" : "下向き"}（20日で${signPct(slope)}）` +
+        (on
+          ? ' → <b style="color:#c0392b">撤退条件に該当</b>'
+          : r.flatDays
+          ? ` → 未該当（今の価格のまま横ばいなら約${r.flatDays}営業日後に下向き）`
+          : " → 未該当")
+    );
+  } else {
+    lines.push("① 連動先の指数が判定できません（2倍型で対応表にない銘柄）");
+  }
+
+  // ② 安全弁
+  const floor = lev ? -40 : -30;
+  if (upPct != null) {
+    const on = upPct <= floor;
+    hit = hit || on;
+    lines.push(`② 安全弁 ${floor}%：今 ${signPct(upPct)}` + (on ? ' → <b style="color:#c0392b">撤退条件に該当</b>' : ` → あと${(upPct - floor).toFixed(1)}%`));
+  }
+
+  // ③ 期限
+  const passed = businessDaysSince(firstDate);
+  const due = addBusinessDays(firstDate, 63);
+  const on3 = passed >= 63;
+  hit = hit || on3;
+  lines.push(`③ 63営業日の期限：${due}（${passed}営業日経過）` + (on3 ? ' → <b style="color:#c0392b">期限到来</b>' : ""));
+
+  return `<div style="margin-top:6px;padding:6px 8px;border-left:3px solid ${hit ? "#c0392b" : "#888"};background:#8881;font-size:12px;line-height:1.7;">
+    ${lines.map((l) => `<div>${l}</div>`).join("")}
+    <div class="meta">${sym && trend?.generated ? `判定は${new Date(trend.generated).toLocaleDateString("ja-JP")}の終値。祝日は数えていません` : ""}</div>
+  </div>`;
+}
+
 // ---------- 描画 ----------
 let tradesCache = [];
 
@@ -91,6 +175,16 @@ async function loadTrades() {
       .select("code,last_price,last_change_pct")
       .in("code", codes);
     (states || []).forEach((s) => (priceByCode[s.code] = s));
+  }
+
+  // 撤退判定用（200日線）。ページ生成が毎営業日つくる web/trend.json を読む
+  let trend = null;
+  if (open.length > 0) {
+    try {
+      trend = await fetch(`trend.json?t=${Date.now()}`, { cache: "no-store" }).then((r) => (r.ok ? r.json() : null));
+    } catch (e) {
+      trend = null;
+    }
   }
 
   const st = (statsRows && statsRows[0]) || {};
@@ -141,6 +235,7 @@ async function loadTrades() {
   });
 
   html += `<h2 style="font-size:16px;margin-top:20px;">保有中 (${open.length})</h2>`;
+  html += EXIT_RULE_HTML;
   if (open.length === 0) {
     html += '<div class="empty">保有中の建玉はありません</div>';
   } else {
@@ -166,6 +261,7 @@ async function loadTrades() {
                <span class="meta">(${multi ? "初回 " : ""}${firstDate} / ${daysSince(firstDate)}日経過)</span></div>`;
       html += `<div class="trade-line">現在 ${cur != null ? cur.toLocaleString() + "円" : "—"}
                　<span class="${pnlClass(up)}">${yen(up)}　${signPct(upPct)}</span></div>`;
+      if (g.position_type !== "margin_short") html += exitStatusHtml(g.code, upPct, firstDate, trend);
 
       if (multi) {
         html += `<details class="trade-breakdown"><summary class="meta" style="cursor:pointer;padding:6px 0;">内訳 ${g.items.length}件を表示</summary>`;
