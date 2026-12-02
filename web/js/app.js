@@ -1047,8 +1047,19 @@ async function loadSettings() {
   const { data } = await sb.from("app_settings").select("*").eq("id", 1).single();
   if (data) {
     document.getElementById("default-levels").value = (data.default_alert_levels || []).join(",");
+    const mode = data.notify_mode || "normal";
+    document.querySelectorAll('input[name="notify-mode"]').forEach((r) => (r.checked = r.value === mode));
   }
 }
+
+document.querySelectorAll('input[name="notify-mode"]').forEach((r) =>
+  r.addEventListener("change", async () => {
+    const status = document.getElementById("notify-mode-status");
+    status.textContent = "保存中…";
+    const { error } = await sb.from("app_settings").update({ notify_mode: r.value }).eq("id", 1);
+    status.textContent = error ? "保存に失敗しました: " + error.message : "保存しました（次の価格チェックから反映）";
+  })
+);
 
 document.getElementById("save-levels").addEventListener("click", async () => {
   const text = document.getElementById("default-levels").value;

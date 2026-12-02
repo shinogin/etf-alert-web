@@ -153,6 +153,83 @@ function cumulativeThreshold(catalogEntry) {
   return catLevels === THEME_DEFAULT_LEVELS ? CUM_THEME_LEVEL : CUM_INDEX_LEVEL;
 }
 
+
+// ---------- 通知方式（設定画面で切り替え。app_settings.notify_mode） ----------
+//  normal: 当日の下落率がレベルに届いたら通知（従来どおり）
+//  edge  : スクリーニングの判定が「強」か「中」になったら通知（同じ銘柄は14日に1回まで）
+//  strict: 当日の下落率がレベルに届き、かつ判定が「強」か「中」のときだけ通知
+// 2026-12 の全株式ETF10年検証（同じ銘柄は2週間に1回まで）:
+//  normal 1銘柄あたり年2.4回・63日後に利益69% / edge 年2.1回・79% / strict 年0.9回・81%
+// 判定はアプリのスクリーニングタブ（web/js/screen.js の classifyTier）と同じ基準。
+const TIER_LABEL = { strong: "強", mid: "中", weak: "弱", caution: "注意", none: "なし", out: "対象外" };
+function tierProfile(entry) {
+  const lv = categoryDefaultLevels(entry);
+  if (!entry || (Array.isArray(lv) && lv.length === 0)) return "out"; // コモディティ・インバース
+  if (entry.is_leveraged) return "equity_lev";
+  if (entry.category === "債券" || entry.category === "REIT") return "out";
+  return "equity";
+}
+function classifyTier(profile, dd20, br) {
+  if (profile !== "equity" && profile !== "equity_lev") return "out";
+  if (dd20 == null) return "none";
+  const broad = br != null && br >= 20;
+  if (profile === "equity_lev") {
+    if (dd20 <= -10 && broad) return "strong";
+    if (dd20 <= -10 || (dd20 <= -7 && broad)) return "mid";
+    if (dd20 <= -7) return "weak";
+    return "none";
+  }
+  if (dd20 <= -10 && broad) return "strong";
+  if (dd20 <= -7 && broad) return "mid";
+  if (dd20 <= -10 && br != null && br < 5) return "caution";
+  if (dd20 <= -7) return "weak";
+  return "none";
+}
+function breadthLabel(br) {
+  if (br == null) return "不明";
+  if (br >= 50) return "全面安";
+  if (br >= 20) return "広い下げ";
+  if (br >= 5) return "一部で下げ";
+  return "平常";
+}
+// 市場全体の下げ度合い = 株式ETF(指数系・テーマ系、売買代金1千万円以上)のうち20日高値から-10%以下の割合
+async function loadBreadth(today) {
+  try {
+    const { data: dateRows } = await supabase
+      .from("daily_price").select("date").eq("code", "1306").lt("date", today)
+      .order("date", { ascending: false }).limit(24);
+    const dates = [today, ...(dateRows || []).map((r) => r.date)];
+    const perDate = await Promise.all(
+      dates.map((d) => supabase.from("daily_price").select("code,close,change_pct").eq("date", d).limit(1000))
+    );
+    const maxRows = Math.max(0, ...perDate.map((p) => (p.data || []).length));
+    const usable = dates
+      .map((d, i) => ({ d, rows: perDate[i].data || [] }))
+      .filter((x) => x.rows.length >= maxRows * 0.5)
+      .filter((x) => x.rows.filter((r) => r.change_pct === 0).length < x.rows.length * 0.8)
+      .slice(0, 21);
+    const byCode = {};
+    usable.forEach((x) => x.rows.forEach((r) => r.close != null && (byCode[r.code] ||= []).push(r.close)));
+    const { data: cat } = await supabase.from("etf_catalog").select("code,name,index_name,category,is_leveraged,is_inverse");
+    const { data: st } = await supabase.from("etf_user_state").select("code,last_turnover");
+    const tv = Object.fromEntries((st || []).map((r) => [r.code, r.last_turnover]));
+    let n = 0, deep = 0;
+    for (const e of cat || []) {
+      const lv = categoryDefaultLevels(e);
+      if (lv !== INDEX_DEFAULT_LEVELS && lv !== THEME_DEFAULT_LEVELS) continue;
+      if ((tv[e.code] ?? 0) < 1e7) continue;
+      const c = byCode[e.code];
+      if (!c || c.length < 6) continue;
+      n++;
+      if ((c[0] / Math.max(...c) - 1) * 100 <= -10) deep++;
+    }
+    return n ? (deep / n) * 100 : null;
+  } catch (e) {
+    console.warn("市場全体の集計に失敗:", e.message);
+    return null;
+  }
+}
+
 async function main() {
   const now = new Date();
   if (!isBusinessDayJST(now)) {
@@ -164,6 +241,9 @@ async function main() {
 
   const { data: settings } = await supabase.from("app_settings").select("*").eq("id", 1).single();
   const defaultLevels = settings?.default_alert_levels ?? [-3, -5, -7, -10];
+  const notifyMode = settings?.notify_mode || "normal";
+  const breadth = await loadBreadth(today);
+  console.log(`通知方式: ${notifyMode} / 市場全体: ${breadth == null ? "不明" : breadth.toFixed(1) + "%"}`);
 
   const { data: watched, error } = await supabase
     .from("etf_user_state")
@@ -204,7 +284,7 @@ async function main() {
       .eq("code", state.code)
       .lt("date", today)
       .order("date", { ascending: false })
-      .limit(CUM_WINDOW_DAYS);
+      .limit(Math.max(CUM_WINDOW_DAYS, 20));
     const previousClose = prevRows && prevRows[0] ? prevRows[0].close : yahooPrevClose;
 
     if (previousClose == null) {
@@ -225,7 +305,29 @@ async function main() {
     const levels = (
       state.custom_alert_levels ?? categoryDefaultLevels(state.etf_catalog) ?? defaultLevels
     ).slice().sort((a, b) => b - a);
-    const reached = decideLevel(changePct, levels, notifiedLevelToday);
+    const levelHit = decideLevel(changePct, levels, notifiedLevelToday);
+
+    // 優位性の段階（20日高値比 × 市場全体）
+    const closes = [close, ...(prevRows || []).map((r) => r.close).filter((x) => x != null)].slice(0, 21);
+    const dd20 = closes.length >= 6 ? (close / Math.max(...closes) - 1) * 100 : null;
+    const tier = classifyTier(tierProfile(state.etf_catalog), dd20, breadth);
+    const isEdge = tier === "strong" || tier === "mid";
+    const tierText = `\n判定: ${TIER_LABEL[tier]}（20日高値比 ${dd20 == null ? "—" : dd20.toFixed(1) + "%"}／市場全体: ${breadthLabel(breadth)}）`;
+
+    let reached = null;
+    let edgeFire = false;
+    if (notifyMode === "strict") {
+      reached = levelHit != null && isEdge ? levelHit : null;
+    } else if (notifyMode === "edge") {
+      if (isEdge && notifiedLevelToday == null) {
+        const since = new Date(now.getTime() - 14 * 86400000).toISOString().slice(0, 10);
+        const { data: recent } = await supabase
+          .from("notification_record").select("id").eq("code", state.code).gte("date", since).limit(1);
+        edgeFire = !recent || recent.length === 0;
+      }
+    } else {
+      reached = levelHit;
+    }
 
     await supabase
       .from("etf_user_state")
@@ -235,12 +337,12 @@ async function main() {
         last_volume: volume,
         last_turnover: turnover,
         last_updated_at: now.toISOString(),
-        notified_level_today: reached != null ? reached : notifiedLevelToday,
+        notified_level_today: reached != null ? reached : edgeFire ? Math.round(dd20) : notifiedLevelToday,
       })
       .eq("code", state.code);
 
     await supabase.from("daily_price").upsert(
-      { code: state.code, date: today, close, change_pct: changePct, reached_level: reached, notified: reached != null },
+      { code: state.code, date: today, close, change_pct: changePct, reached_level: reached, notified: reached != null || edgeFire },
       { onConflict: "code,date" }
     );
 
@@ -269,13 +371,29 @@ async function main() {
 
       const payload = JSON.stringify({
         title: state.code,
-        body: `前日比 ${changePct.toFixed(1)}%（${reached}%到達）${planText}${statText}`,
+        body: `前日比 ${changePct.toFixed(1)}%（${reached}%到達）${planText}${tierText}${statText}`,
         code: state.code,
       });
 
       await sendToAll(subscriptions, payload);
       console.log(`${state.code}: ${reached}%到達を通知しました`);
-    } else {
+    } else if (edgeFire) {
+      await supabase.from("notification_record").insert({
+        code: state.code,
+        date: today,
+        fired_at: now.toISOString(),
+        level: Math.round(dd20),
+        price: close,
+        change_pct: changePct,
+      });
+      const payload = JSON.stringify({
+        title: state.code,
+        body: `優位性: ${TIER_LABEL[tier]}（20日高値比 ${dd20.toFixed(1)}%／市場全体: ${breadthLabel(breadth)}）\n前日比 ${changePct.toFixed(1)}%`,
+        code: state.code,
+      });
+      await sendToAll(subscriptions, payload);
+      console.log(`${state.code}: 優位性「${TIER_LABEL[tier]}」を通知しました`);
+    } else if (notifyMode === "normal") {
       // 単日では閾値に届かなかった場合のみ、複数日「じわじわ型」の累積下落を判定する。
       // (最終日に大きく下げたケースは単日通知のほうが本質なので二重通知しない)
       const cumThreshold = cumulativeThreshold(state.etf_catalog);

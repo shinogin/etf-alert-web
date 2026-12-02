@@ -183,6 +183,17 @@
     <p id="test-status" style="font-size:12px;opacity:0.7;"></p>
   </div>
 
+  <div class="card">
+    <h3>通知の方式</h3>
+    <div id="notify-mode" style="display:flex;flex-direction:column;gap:8px;font-size:13px;">
+      <label><input type="radio" name="notify-mode" value="normal" /> <b>ふつう</b>：当日の下落率がレベルに届いたら通知（1銘柄あたり年2.4回・63日後に利益69%）</label>
+      <label><input type="radio" name="notify-mode" value="edge" /> <b>優位性あり</b>：スクリーニングの判定が「強」か「中」になったら通知（年2.1回・79%）</label>
+      <label><input type="radio" name="notify-mode" value="strict" /> <b>厳選</b>：当日の下落率がレベルに届き、かつ「強」か「中」のときだけ（年0.9回・81%）</label>
+    </div>
+    <p style="font-size:11px;opacity:0.7;margin-top:6px;">数字は過去10年・株式ETFの検証。どの方式でも通知文に判定（強・中・弱・なし）が入ります。選ぶとすぐ保存されます。</p>
+    <p id="notify-mode-status" style="font-size:12px;opacity:0.8;"></p>
+  </div>
+
   <div class="card levels">
     <h3>既定通知レベル</h3>
     <label style="font-size:13px;">カンマ区切り、例: -2,-3,-5,-7</label>
